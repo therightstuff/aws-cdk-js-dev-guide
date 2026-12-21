@@ -36,6 +36,6 @@
     "simple-recursive-checksum": "^0.0.15",
     "source-map-support": "^0.5.21",
     "tsx": "^4.23.16",
-    "typescript": "~7.0.2"
+    "typescript": "~7.1.2"
   }
 }

@@ -31,7 +31,7 @@
     "dotenv": "^18.0.10",
     "eslint": "^10.17.0",
     "fs-extra": "^11.4.1",
-    "globals": "^17.15.0",
+    "globals": "^17.15.1",
     "jest": "^30.5.2",
     "simple-recursive-checksum": "^0.0.15",
     "source-map-support": "^0.5.21",

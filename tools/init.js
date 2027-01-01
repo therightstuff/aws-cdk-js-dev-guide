@@ -10,7 +10,7 @@ const readline = require('node:readline');
 const repoBaseUrl = 'https://raw.githubusercontent.com/therightstuff/aws-cdk-js-dev-guide/main/';
 
 // Keep prompts self-contained: curl | node downloads only this file.
-function askQuestion(query) {
+function createPrompts() {
     let input = process.stdin;
     if (!input.isTTY && process.platform !== 'win32') {
         try {
@@ -21,12 +21,22 @@ function askQuestion(query) {
     }
 
     const rl = readline.createInterface({ input, output: process.stdout });
-    return new Promise(resolve => rl.question(query, answer => {
-        rl.close();
-        if (input !== process.stdin) input.destroy();
-        resolve(answer);
-    }));
+    const lines = rl[Symbol.asyncIterator]();
+    return {
+        async ask(query) {
+            process.stdout.write(query);
+            const { value, done } = await lines.next();
+            if (done) throw new Error('Input closed. Initialization cancelled.');
+            return value;
+        },
+        close() {
+            rl.close();
+            if (input !== process.stdin) input.destroy();
+        },
+    };
 }
+
+const prompts = createPrompts();
 
 function fetchFile(relativePath) {
     return new Promise((resolve, reject) => {
@@ -43,28 +53,134 @@ function fetchFile(relativePath) {
     });
 }
 
+const isYes = answer => ['y', 'yes'].includes(answer.trim().toLowerCase());
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+
+async function chooseBackup(projectDir) {
+    if (!stat(projectDir).isDirectory()) throw new Error('Expected a directory, not a file or symlink.');
+    const relative = path.relative(fs.realpathSync(projectDir), fs.realpathSync(process.cwd()));
+    if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) {
+        throw new Error('Run init from outside the target directory.');
+    }
+
+    const accepted = await prompts.ask(`WARNING: Initializing ${projectDir} may permanently overwrite files. Accept this risk? (y/N): `);
+    if (!isYes(accepted)) throw new Error('Initialization cancelled.');
+
+    const answer = await prompts.ask('Move existing contents to a subfolder? [Y/n] (n = overwrite matching files): ');
+    if (['n', 'no'].includes(answer.trim().toLowerCase())) return null;
+    if (answer.trim() && !isYes(answer)) throw new Error('Expected yes or no.');
+
+    const name = (await prompts.ask('Subfolder name: ')).trim();
+    if (!name || ['.', '..', '.git'].includes(name.toLowerCase()) || /[/\\:\0]/.test(name)) {
+        throw new Error('Enter a single subfolder name other than .git, . or ..');
+    }
+    return name;
+}
+
+// Keep replaced entries until every copy succeeds. Never follow an existing symlink.
+function overlay(source, target, replaced, undo) {
+    const existing = stat(target);
+    if (existing?.isDirectory() && stat(source).isDirectory()) {
+        for (const entry of fs.readdirSync(source)) {
+            overlay(path.join(source, entry), path.join(target, entry), replaced, undo);
+        }
+        return;
+    }
+    if (existing) {
+        const saved = path.join(replaced, String(undo.length));
+        fs.renameSync(target, saved);
+        undo.push(() => fs.renameSync(saved, target));
+    }
+    undo.push(() => fs.rmSync(target, { recursive: true, force: true }));
+    fs.cpSync(source, target, { recursive: true, verbatimSymlinks: true });
+}
+
+async function reinitialize(projectDir, backupName, initialize) {
+    const temp = fs.mkdtempSync(path.join(path.dirname(projectDir), '.cdk-init-'));
+    const original = path.join(temp, 'original');
+    const generated = path.join(temp, 'generated');
+    const undo = [];
+    function move(from, to) {
+        fs.renameSync(from, to);
+        undo.push(() => fs.renameSync(to, from));
+    }
+
+    console.log(`Temporary project storage: ${temp}`);
+    try {
+        move(projectDir, original);
+        fs.mkdirSync(projectDir);
+        undo.push(() => fs.rmSync(projectDir, { recursive: true, force: true }));
+        await initialize();
+
+        if (backupName) {
+            const backup = path.join(projectDir, backupName);
+            if (stat(backup)) throw new Error(`Generated project already contains ${backupName}.`);
+            move(original, backup);
+            const git = path.join(projectDir, '.git');
+            const oldGit = path.join(backup, '.git');
+            if (stat(oldGit)) {
+                fs.rmSync(git, { recursive: true, force: true });
+                move(oldGit, git);
+            }
+        } else {
+            move(projectDir, generated);
+            fs.renameSync(original, projectDir);
+            // The original is back in place. Only undo the overlay from here on.
+            undo.length = 0;
+            for (const entry of fs.readdirSync(generated)) {
+                if (entry === '.git' && stat(path.join(projectDir, entry))) continue;
+                overlay(path.join(generated, entry), path.join(projectDir, entry), temp, undo);
+            }
+        }
+    } catch (error) {
+        try {
+            for (const restore of undo.reverse()) restore();
+        } catch (restoreError) {
+            throw new AggregateError([error, restoreError], `Recovery incomplete. Check ${temp} and ${projectDir}.`, { cause: restoreError });
+        }
+        fs.rmSync(temp, { recursive: true, force: true });
+        throw error;
+    }
+    fs.rmSync(temp, { recursive: true, force: true });
+}
+
 async function main() {
-    const projectName = await askQuestion('Enter project name: ');
-    if (!projectName) {
-        console.error('Project name is required.');
-        process.exit(1);
+    const projectName = await prompts.ask('Enter project name: ');
+    if (!projectName.trim()) throw new Error('Project name is required.');
+
+    const useCertStack = isYes(await prompts.ask('Use certificate stack? (y/N): '));
+    const cwd = process.cwd();
+    const projectDir = path.resolve(cwd, projectName);
+    const initialize = async () => {
+        console.log(`Initializing project ${projectName}...`);
+        process.chdir(projectDir);
+        try {
+            await initializeProject(projectName, useCertStack);
+        } finally {
+            process.chdir(cwd);
+        }
+    };
+
+    const existing = stat(projectDir);
+    let backupName;
+    if (existing) {
+        if (!process.argv.slice(2).some(arg => arg === '-f' || arg === '--force')) {
+            throw new Error(`Directory ${projectName} already exists. Use -f or --force to reinitialize it.`);
+        }
+        backupName = await chooseBackup(projectDir);
     }
+    prompts.close();
 
-    const certStackAnswer = await askQuestion('Use certificate stack? (y/N): ');
-    const yesAnswers = ['y', 'yes'];
-    const useCertStack = yesAnswers.includes(certStackAnswer.toLowerCase());
-    const projectDir = path.resolve(process.cwd(), projectName);
-
-    console.log(`Initializing project ${projectName}...`);
-
-    if (fs.existsSync(projectDir)) {
-        console.error(`Directory ${projectName} already exists.`);
-        process.exit(1);
+    if (existing) {
+        await reinitialize(projectDir, backupName, initialize);
+    } else {
+        fs.mkdirSync(projectDir);
+        await initialize();
     }
+    console.log('Done! Project initialized.');
+}
 
-    fs.mkdirSync(projectDir);
-    process.chdir(projectDir);
-
+async function initializeProject(projectName, useCertStack) {
     console.log('Running cdk init...');
     execSync('npx cdk init app --language typescript', { stdio: ['ignore', 'inherit', 'inherit'] });
 
@@ -303,13 +419,9 @@ async function main() {
     console.log('Running npm install...');
     // Ignore stdin so npm doesn't try to read from the curl pipe
     execSync('npm install', { stdio: ['ignore', 'inherit', 'inherit'] });
-
-    console.log('Done! Project initialized.');
 }
 
-main().catch(err => {
+main().then(() => process.exit(0), err => {
     console.error(err);
     process.exit(1);
-}).then(() => {
-    process.exit(0);
 });

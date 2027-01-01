@@ -8,6 +8,8 @@ To initialize a new project using this template, call the [`tools/init.js`](tool
 
 ```bash
 curl https://raw.githubusercontent.com/therightstuff/aws-cdk-js-dev-guide/refs/heads/main/tools/init.js | node
+# to run it in force mode
+curl https://raw.githubusercontent.com/therightstuff/aws-cdk-js-dev-guide/refs/heads/main/tools/init.js | node - --force
 ```
 
 This will prompt you for a project name (and whether or not you require a certificate stack for domain management) and then initialize a new CDK project accordingly, copying over the  modifications recommended by this repository.
@@ -21,6 +23,17 @@ To compare your changes against the latest state of this repository, you can run
 ```bash
 ./tools/diff.js -h
 ```
+
+### Reinitializing an existing directory
+
+Run `node tools/init.js --force` (or `-f`) from outside the target directory. For the download command above, replace `| node` with `| node - --force`. Without the flag, the initializer stops if the directory exists.
+
+After you accept the risk of overwriting files, choose how to handle the existing contents.
+
+- **Yes** moves the existing contents into a subfolder you name, such as `previous`. Choose a name the generated project does not use.
+- **No** copies the generated project over the original. Matching files are replaced, including dotfiles. Unrelated files remain in place.
+
+Both options preserve the original `.git` at the project root. If the original directory had no `.git`, the initializer keeps the generated one.
 
 ## Useful commands
 
